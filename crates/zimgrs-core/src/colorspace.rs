@@ -424,12 +424,11 @@ pub fn convert_colorspace(
                 c[2] = c[2].max(0.0).powf(1.0 / 2.4);
             } else {
                 if display_referred && dst.transfer == TransferCharacteristics::StdB67 {
-                    // Display -> HLG scene (1000 nits peak)
+                    // zimg applies per-channel inverse OOTF for arib-std-b67 (BT.2100 gamma 1.2)
                     let s = dst.nominal_peak_luminance / HLG_PEAK_NITS;
-                    c[0] = (c[0] * s).max(0.0);
-                    c[1] = (c[1] * s).max(0.0);
-                    c[2] = (c[2] * s).max(0.0);
-                    c = apply_ootf(c, dst.primaries, 1.0 / HLG_GAMMA);
+                    c[0] = (c[0] * s).max(0.0).powf(1.0 / HLG_GAMMA);
+                    c[1] = (c[1] * s).max(0.0).powf(1.0 / HLG_GAMMA);
+                    c[2] = (c[2] * s).max(0.0).powf(1.0 / HLG_GAMMA);
                 }
 
                 c[0] = from_linear(c[0], dst.transfer, dst.nominal_peak_luminance);

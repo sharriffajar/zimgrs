@@ -666,11 +666,11 @@ impl CompiledGraph {
                             && self.dst_format.transfer_characteristics
                                 == TransferCharacteristics::StdB67
                         {
+                            // zimg applies per-channel inverse OOTF for arib-std-b67 (BT.2100 gamma 1.2)
                             let s = self.dst_format.nominal_peak_luminance / HLG_PEAK_NITS;
-                            c[0] = (c[0] * s).max(0.0);
-                            c[1] = (c[1] * s).max(0.0);
-                            c[2] = (c[2] * s).max(0.0);
-                            c = apply_ootf(c, self.dst_format.color_primaries, 1.0 / HLG_GAMMA);
+                            for ch in &mut c {
+                                *ch = (*ch * s).max(0.0).powf(1.0 / HLG_GAMMA);
+                            }
                         }
                         for ch in &mut c {
                             *ch = dst_lut_ref
