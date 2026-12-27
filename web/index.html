@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>zimgrs HDR Color Studio (WASM)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: #0b1120; color: #e2e8f0; display: flex; justify-content: center; padding: 2rem 1rem;
+    }
+    .app { width: 100%; max-width: 960px; }
+    h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+    .sub { color: #94a3b8; font-size: .9rem; margin-bottom: 1.25rem; }
+    .grid { display: grid; grid-template-columns: 280px 1fr; gap: 1.25rem; }
+    @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } }
+    .panel { background: #111a2e; border: 1px solid #1e293b; border-radius: 10px; padding: 1rem; }
+    label { display: block; font-size: .8rem; color: #94a3b8; margin: .75rem 0 .3rem; }
+    label:first-child { margin-top: 0; }
+    select, input[type=range] {
+      width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #334155;
+      border-radius: 6px; padding: .45rem .5rem; font-size: .9rem;
+    }
+    canvas { width: 100%; height: auto; border-radius: 8px; border: 1px solid #1e293b; display: block; }
+    .stats { display: flex; justify-content: space-between; font-size: .8rem; color: #94a3b8; margin-top: .6rem; }
+    svg { width: 100%; height: 140px; margin-top: 1rem; background: #0b1220; border-radius: 6px; border: 1px solid #1e293b; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>zimgrs HDR Color Studio</h1>
+    <div class="sub">Pure-Rust <code>zimgrs-core</code> compiled to WebAssembly (<span id="ver">loading…</span>)</div>
+    <div class="grid">
+      <div class="panel">
+        <label for="filter">Resampling Filter (2× upscale)</label>
+        <select id="filter">
+          <option value="0">Point</option>
+          <option value="1">Bilinear</option>
+          <option value="2">Bicubic (Catmull-Rom)</option>
+          <option value="3">Spline16</option>
+          <option value="4">Spline36</option>
+          <option value="5" selected>Lanczos-3</option>
+          <option value="6">Spline64</option>
+        </select>
+
+        <label for="transfer">Transfer Function (OETF)</label>
+        <select id="transfer">
+          <option value="0">Linear</option>
+          <option value="1">BT.709</option>
+          <option value="2">sRGB (IEC 61966-2-1)</option>
+          <option value="3" selected>PQ (SMPTE ST 2084)</option>
+          <option value="4">HLG (ARIB STD-B67)</option>
+        </select>
+
+        <label for="dither">Dithering</label>
+        <select id="dither">
+          <option value="0">None</option>
+          <option value="1" selected>Ordered (Bayer 8×8)</option>
+          <option value="2">Random (xorshift64*)</option>
+          <option value="3">Error Diffusion (Floyd-Steinberg)</option>
+        </select>
+
+        <label for="peak">Nominal Peak Luminance: <strong id="peakVal">1000</strong> nits</label>
+        <input id="peak" type="range" min="100" max="4000" step="50" value="1000" />
+
+        <svg id="curve" viewBox="0 0 260 120" preserveAspectRatio="none">
+          <line x1="10" y1="110" x2="250" y2="110" stroke="#334155" />
+          <line x1="10" y1="10" x2="10" y2="110" stroke="#334155" />
+          <polyline id="curvePath" fill="none" stroke="#38bdf8" stroke-width="2" />
+        </svg>
+      </div>
+      <div class="panel">
+        <canvas id="canvas" width="640" height="360"></canvas>
+        <div class="stats">
+          <span id="meta">640×360 RGBA8 (from 320×180 linear RGB)</span>
+          <span id="timing">—</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script type="module">
+    import init, { version, render_demo_rgba, transfer_curve_points } from "./pkg/zimgrs_web.js";
+    await init();
+    document.getElementById("ver").textContent = `v${version()}`;
+
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const elFilter = document.getElementById("filter");
+    const elTransfer = document.getElementById("transfer");
+    const elDither = document.getElementById("dither");
+    const elPeak = document.getElementById("peak");
+    const elPeakVal = document.getElementById("peakVal");
+    const elTiming = document.getElementById("timing");
+    const elCurvePath = document.getElementById("curvePath");
+
+    function render() {
+      const f = Number(elFilter.value);
+      const t = Number(elTransfer.value);
+      const d = Number(elDither.value);
+      const peak = Number(elPeak.value);
+      elPeakVal.textContent = peak;
+
+      const t0 = performance.now();
+      const rgba = render_demo_rgba(canvas.width, canvas.height, f, t, d, peak);
+      const dt = performance.now() - t0;
+      const img = new ImageData(new Uint8ClampedArray(rgba), canvas.width, canvas.height);
+      ctx.putImageData(img, 0, 0);
+      elTiming.textContent = `WASM render: ${dt.toFixed(2)} ms`;
+
+      const pts = transfer_curve_points(t, peak, 64);
+      const coords = Array.from(pts, (y, i) => {
+        const px = 10 + (i / (pts.length - 1)) * 240;
+        const py = 110 - Math.min(Math.max(y, 0), 1) * 100;
+        return `${px.toFixed(1)},${py.toFixed(1)}`;
+      }).join(" ");
+      elCurvePath.setAttribute("points", coords);
+    }
+
+    for (const el of [elFilter, elTransfer, elDither, elPeak]) {
+      el.addEventListener("input", render);
+    }
+    render();
+  </script>
+</body>
+</html>

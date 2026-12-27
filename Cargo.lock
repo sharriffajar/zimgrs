@@ -1186,3 +1186,11 @@ dependencies = [
  "wgpu",
  "zimgrs-core",
 ]
+
+[[package]]
+name = "zimgrs-web"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+ "zimgrs-core",
+]

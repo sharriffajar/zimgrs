@@ -38,6 +38,6 @@ Legenda:
 
 ## Opsional & Rilis (`crates.io` / `nvm.web.id`)
 
-- [ ] **WASM HDR Color Studio (`crates/zimgrs-web`, `web/`)** : preview live scaling & HDR transfer ramp di `https://nvm.web.id/zimgrs/studio/`.
+- [x] **WASM HDR Color Studio (`crates/zimgrs-web`, `web/`)** : `#![forbid(unsafe_code)]`, compiled ke `wasm32-unknown-unknown` (**`83 KB`** `.wasm` via `wasm-bindgen`) dengan preview live scaling 7 filter, transfer HDR PQ/HLG/BT.709/sRGB + grafik SVG, peak luminance slider, dan 4 mode dithering.
 - [ ] **CI & rilis lintas platform** : GitHub Actions, `cargo-deny`, biner prebuilt `libzimg.so.2`, publikasi **crates.io**.
 - [ ] **Integrasi ke ekosistem NVM** : halaman `nvm.web.id/zimgrs/` dan pembaruan node `sws-zimg` di `/notes/ffmpeg-rust-rewrite-map/` dari *True Blindspot* ke *NVM Lab Shipped [C-ABI Drop-In]*.

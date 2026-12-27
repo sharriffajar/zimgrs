@@ -5,6 +5,7 @@ members = [
     "crates/zimgrs-core",
     "crates/zimgrs-capi",
     "crates/zimgrs-gpu",
+    "crates/zimgrs-web",
     "crates/zimgrs-diff-test",
 ]
 
