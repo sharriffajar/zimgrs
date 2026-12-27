@@ -60,8 +60,8 @@ const ZIMG_RESIZE_BILINEAR: c_int = 1;
 const ZIMG_RESIZE_BICUBIC: c_int = 2;
 const ZIMG_RESIZE_SPLINE16: c_int = 3;
 const ZIMG_RESIZE_SPLINE36: c_int = 4;
-const ZIMG_RESIZE_SPLINE64: c_int = 5;
-const ZIMG_RESIZE_LANCZOS: c_int = 6;
+const ZIMG_RESIZE_LANCZOS: c_int = 5;
+const ZIMG_RESIZE_SPLINE64: c_int = 6;
 
 // zimg_dither_type_e
 const ZIMG_DITHER_NONE: c_int = 0;
