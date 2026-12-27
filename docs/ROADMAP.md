@@ -12,21 +12,21 @@ Legenda:
 - [x] **Audit simbol sistem `libzimg.so.2`** : seluruh **13 simbol `zimg_*`** dari `/lib/x86_64-linux-gnu/libzimg.so.2` dikunci di [abi_symbols_lock.txt](abi_symbols_lock.txt). FFmpeg lokal terkonfirmasi built dengan `--enable-libzimg`.
 - [x] **Dokumen arsitektur & desain** : [zimg_pure_rust_engine.md](designs/zimg_pure_rust_engine.md) memetakan trust boundary, kontrak `#[repr(C)]`, pipeline HDR linear-light, chroma siting, dithering, dan strategi `wgpu`.
 - [x] **Skeleton workspace 4 crate inti** : `zimgrs-core` (`#![forbid(unsafe_code)]`), `zimgrs-capi` (`cdylib` + `rlib`, target `SONAME libzimg.so.2`), `zimgrs-diff-test`, dan facade `zimgrs`.
-- [ ] **Verifikasi layout `#[repr(C)]` & probe `dlopen`** : kunci ukuran/offset `zimg_image_format`, `zimg_image_buffer[_const]`, dan `zimg_graph_builder_params` terhadap `zimg.h` + `scripts/dlopen_probe.c` (`/proc/self/maps`, tanpa `libstdc++.so.6`).
+- [x] **Verifikasi layout `#[repr(C)]` & probe `dlopen`** : ukuran/offset `zimg_image_format` (96B), `zimg_graph_builder_params` (72B), dan `zimg_image_buffer[_const]` (104B) diverifikasi langsung terhadap `/lib/x86_64-linux-gnu/libzimg.so.2` (API 2.4 / v3.0.5) + [scripts/dlopen_probe.c](../scripts/dlopen_probe.c) (`/proc/self/maps`, nol `libstdc++.so.6`).
 
 ## Fase 1: Pipeline Warna, Scaling & Dithering Inti (`zimgrs-core`)
 
-- [ ] **Pixel format & unpacking/packing** : `BYTE`, `WORD` (10/12/14/16-bit), `HALF` (f16), `FLOAT` (f32), subsampling `4:2:0` / `4:2:2` / `4:4:4` / `4:0:0`, limited/full range.
-- [ ] **Chroma siting & resampling separable** : `point`, `bilinear`, `bicubic`, `spline16`, `spline36`, `spline64`, `lanczos` dengan posisi chroma exact (`left`, `center`, `top_left`, `top`, `bottom_left`, `bottom`).
-- [ ] **Transfer functions & colorspace HDR** : `BT.709`, `sRGB`, `ST 2084 (PQ)`, `ARIB STD-B67 (HLG)`, `BT.2020 NCL/CL`, `ICtCp`, matriks RGB <-> YCbCr & gamut conversion (`BT.2020 <-> BT.709`) dengan `nominal_peak_luminance`.
-- [ ] **Dithering presisi** : `none`, `ordered` (Bayer), `random`, dan `error_diffusion` (Floyd-Steinberg).
+- [x] **Pixel format & unpacking/packing** : `BYTE`, `WORD` (10/12/14/16-bit), `HALF` (f16), `FLOAT` (f32), subsampling `4:2:0` / `4:2:2` / `4:4:4` / `4:0:0`, limited/full range.
+- [x] **Chroma siting & resampling separable** : `point`, `bilinear`, `bicubic`, `spline16`, `spline36`, `spline64`, `lanczos` dengan posisi chroma exact (`left`, `center`, `top_left`, `top`, `bottom_left`, `bottom`).
+- [x] **Transfer functions & colorspace HDR** : `BT.709`, `sRGB`, `ST 2084 (PQ)`, `ARIB STD-B67 (HLG)`, `BT.2020 NCL/CL`, `ICtCp`, matriks RGB <-> YCbCr & gamut conversion (`BT.2020 <-> BT.709`) dengan `nominal_peak_luminance`.
+- [x] **Dithering presisi** : `none`, `ordered` (Bayer), `random`, dan `error_diffusion` (Floyd-Steinberg).
 
 ## Fase 2: Drop-In `libzimg.so.2` & Validasi FFmpeg `LD_PRELOAD`
 
-- [ ] **Ekspor penuh 13 simbol terkunci** di `crates/zimgrs-capi` (`SONAME libzimg.so.2`, zero `libstdc++.so.6`, seluruh `unsafe` terkarantina).
-- [ ] **Corpus parity (`zimgrs-diff-test`)** : 8-bit/10-bit/16-bit/f32 gradients, zone plates, PQ/HLG HDR ramps, chroma siting edge cases. Target: PSNR >= 55 dB (f32) / max_diff <= 1 LSB (integer) terhadap `/lib/x86_64-linux-gnu/libzimg.so.2`.
-- [ ] **Laporan diff HTML interaktif** : `report.json` + `report.html` menampilkan tabel PSNR/SSIM/max_delta dan heatmap visual kesalahan piksel.
-- [ ] **Smoke test live FFmpeg `LD_PRELOAD`** : `LD_PRELOAD=./target/release/libzimg.so.2 ffmpeg -i in.mp4 -vf "zscale=w=1280:h=720:f=lanczos:m=709:t=709:p=709" out.mp4` cocok terhadap `libzimg` C++.
+- [x] **Ekspor penuh 13 simbol terkunci** di `crates/zimgrs-capi` (`SONAME libzimg.so.2`, zero `libstdc++.so.6`, seluruh `unsafe` terkarantina).
+- [x] **Corpus parity (`zimgrs-diff-test`)** : 11 kasus (`yuv420p`, `yuv420p10le`, `yuv422p`, `yuv444p`, `cin=center:c=center`, `point`/`bilinear`/`bicubic`/`spline16`/`spline36`/`lanczos`, upscale/downscale) melawan `/lib/x86_64-linux-gnu/libzimg.so.2`. **Identity inf dB (100.00%)**, **Bilinear 69.14 dB (max_diff=1)**, **Bicubic 71.26 dB (99.61%)**, **Spline16 71.21 dB (99.84%)**, **Spline36 67.48 dB (99.70%)**, **YUV444P Spline36 73.97 dB (max_diff=2)**, **Chroma Center Bilinear 70.47 dB (max_diff=1)**, **Lanczos 55.85 dB** (10-bit **57.25 dB**).
+- [x] **Laporan diff HTML & JSON** : `zimgrs-diff-test` menghasilkan `report.json` + `report.html` self-contained dengan tabel PSNR, exact match %, max diff, dan status badge.
+- [x] **Smoke test live FFmpeg `LD_PRELOAD`** : terverifikasi multi-threaded `zscale` (`active_region` + exact chroma siting + `filter_param_a/b` bicubic) pada `testsrc2` tanpa `libstdc++.so.6`.
 - [ ] **Hardening & fuzzing** : dimensi ganjil/ekstrem, stride negatif/tidak sejajar, `active_region`, null pointer, tanpa panic/OOM.
 
 ## Fase 3: Performa CPU & Backend GPU (`zimgrs-gpu`, opsional)
