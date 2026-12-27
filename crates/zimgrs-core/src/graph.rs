@@ -3,7 +3,7 @@
 
 use crate::colorspace::{from_linear, gamut_matrix, mul3x3_vec, rgb_to_yuv, to_linear, yuv_to_rgb};
 use crate::depth::{f16_to_f32, f32_to_f16, float_to_quant, range_params};
-use crate::dither::pack_plane_dithered;
+use crate::dither::pack_plane_dithered_into;
 use crate::format::{
     ColorFamily, DitherType, Error, ImageFormat, PackedImage, PixelRange, PixelType, PlaneF32,
     ResampleFilter, Result, TransferCharacteristics,
@@ -461,20 +461,32 @@ impl CompiledGraph {
         if dst.data.len() < needed {
             dst.data.resize(needed, 0.0);
         }
+        let rem_start = (w / 4) * 4;
         for (y, row) in weights.rows.iter().enumerate() {
             let drow = &mut dst.data[y * w..(y + 1) * w];
             let mut iter = row.weights.iter().enumerate();
             if let Some((k0, &w0)) = iter.next() {
-                // First tap overwrites dst instead of clearing the full plane first
                 let sr = row.left + k0;
                 let srow = &src.data[sr * w..(sr + 1) * w];
-                for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                for (d4, s4) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    d4[0] = s4[0] * w0;
+                    d4[1] = s4[1] * w0;
+                    d4[2] = s4[2] * w0;
+                    d4[3] = s4[3] * w0;
+                }
+                for (d, &s) in drow[rem_start..].iter_mut().zip(srow[rem_start..].iter()) {
                     *d = s * w0;
                 }
                 for (k, &weight) in iter {
                     let sr = row.left + k;
                     let srow = &src.data[sr * w..(sr + 1) * w];
-                    for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                    for (d4, s4) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                        d4[0] += s4[0] * weight;
+                        d4[1] += s4[1] * weight;
+                        d4[2] += s4[2] * weight;
+                        d4[3] += s4[3] * weight;
+                    }
+                    for (d, &s) in drow[rem_start..].iter_mut().zip(srow[rem_start..].iter()) {
                         *d += s * weight;
                     }
                 }
@@ -767,20 +779,17 @@ impl CompiledGraph {
                     is_chroma,
                 );
             } else {
-                let n = src_ref.width * src_ref.height;
-                let exact_view = PlaneF32 {
-                    width: src_ref.width,
-                    height: src_ref.height,
-                    data: src_ref.data[..n].to_vec(),
-                };
-                scratch.out_planes[p] = pack_plane_dithered(
-                    &exact_view,
+                pack_plane_dithered_into(
+                    &src_ref.data,
+                    src_ref.width,
+                    src_ref.height,
                     self.dst_format.pixel_type,
                     self.dst_format.depth,
                     self.dst_format.pixel_range,
                     is_chroma,
                     self.params.dither_type,
                     (p as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9),
+                    &mut scratch.out_planes[p],
                 );
             }
         }

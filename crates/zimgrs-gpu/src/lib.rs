@@ -719,4 +719,191 @@ impl GpuContext {
             data,
         })
     }
+
+    /// Fused single-encoder GPU pipeline: runs HDR/SDR `colorspace.wgsl` followed by
+    /// Bayer 8x8 `dither.wgsl` on all 3 planes with **zero intermediate PCIe readbacks**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_and_dither_fused(
+        &self,
+        p0: &PlaneF32,
+        p1: &PlaneF32,
+        p2: &PlaneF32,
+        src: ColorspaceParams,
+        dst: ColorspaceParams,
+        depth: u32,
+        range: zimgrs_core::PixelRange,
+    ) -> Result<(PlaneF32, PlaneF32, PlaneF32, f64)> {
+        let count = p0.data.len();
+        let byte_len = (count * 4) as u64;
+        let g = gamut_matrix(src.primaries, dst.primaries);
+        let map_fam = |f: ColorFamily| match f {
+            ColorFamily::Grey => 0,
+            ColorFamily::Rgb => 1,
+            ColorFamily::Yuv => 2,
+        };
+        let map_tf = |t: TransferCharacteristics| match t {
+            TransferCharacteristics::Linear => 0,
+            TransferCharacteristics::Bt709
+            | TransferCharacteristics::Bt601
+            | TransferCharacteristics::Bt2020_10
+            | TransferCharacteristics::Bt2020_12 => 1,
+            TransferCharacteristics::Iec61966_2_1 => 2,
+            TransferCharacteristics::St2084 => 3,
+            TransferCharacteristics::StdB67 => 4,
+            _ => 0,
+        };
+        let map_m = |m: MatrixCoefficients| match m {
+            MatrixCoefficients::Rgb => 0,
+            MatrixCoefficients::Bt709 | MatrixCoefficients::Unspecified => 1,
+            MatrixCoefficients::Bt470bg | MatrixCoefficients::Smpte170m => 2,
+            MatrixCoefficients::Bt2020Ncl | MatrixCoefficients::Bt2020Cl => 3,
+            _ => 1,
+        };
+        let display_ref = matches!(
+            src.transfer,
+            TransferCharacteristics::St2084 | TransferCharacteristics::StdB67
+        ) || matches!(
+            dst.transfer,
+            TransferCharacteristics::St2084 | TransferCharacteristics::StdB67
+        );
+
+        let cs_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fused_cs_params"),
+                contents: bytemuck::bytes_of(&ColorspaceUniform {
+                    count: count as u32,
+                    src_family: map_fam(src.family),
+                    dst_family: map_fam(dst.family),
+                    src_transfer: map_tf(src.transfer),
+                    dst_transfer: map_tf(dst.transfer),
+                    src_matrix: map_m(src.matrix),
+                    dst_matrix: map_m(dst.matrix),
+                    display_ref: display_ref as u32,
+                    src_peak: src.nominal_peak_luminance as f32,
+                    dst_peak: dst.nominal_peak_luminance as f32,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    gamut_row0: [g[0][0] as f32, g[0][1] as f32, g[0][2] as f32, 0.0],
+                    gamut_row1: [g[1][0] as f32, g[1][1] as f32, g[1][2] as f32, 0.0],
+                    gamut_row2: [g[2][0] as f32, g[2][1] as f32, g[2][2] as f32, 0.0],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let s0 = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fused_s0"),
+            contents: bytemuck::cast_slice(&p0.data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let s1 = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fused_s1"),
+            contents: bytemuck::cast_slice(&p1.data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let s2 = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fused_s2"),
+            contents: bytemuck::cast_slice(&p2.data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let mid = [0, 1, 2].map(|_| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fused_mid"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+        let out = [0, 1, 2].map(|_| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fused_out"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+
+        let cs_bgl = self.colorspace_pipeline.get_bind_group_layout(0);
+        let cs_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fused_cs_bg"),
+            layout: &cs_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: s0.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: s1.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: s2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: mid[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: mid[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: mid[2].as_entire_binding() },
+            ],
+        });
+
+        let d_bgl = self.dither_pipeline.get_bind_group_layout(0);
+        let max_val = ((1u32 << depth) - 1) as f32;
+        let d_bgs: Vec<wgpu::BindGroup> = (0..3)
+            .map(|p| {
+                let is_chroma = dst.family == ColorFamily::Yuv && p > 0;
+                let (offset, scale) = zimgrs_core::range_params(depth, range, is_chroma);
+                let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("fused_dither_params"),
+                    contents: bytemuck::bytes_of(&DitherUniform {
+                        width: p0.width as u32,
+                        height: p0.height as u32,
+                        offset: offset as f32,
+                        inv_scale: (1.0 / scale) as f32,
+                        max_val,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fused_dither_bg"),
+                    layout: &d_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: mid[p].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: out[p].as_entire_binding() },
+                    ],
+                })
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fused_pipeline"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.colorspace_pipeline);
+            pass.set_bind_group(0, &cs_bg, &[]);
+            pass.dispatch_workgroups((count as u32).div_ceil(256), 1, 1);
+
+            pass.set_pipeline(&self.dither_pipeline);
+            let gx = (p0.width as u32).div_ceil(16);
+            let gy = (p0.height as u32).div_ceil(16);
+            for bg in &d_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let d0 = self.readback_f32(&out[0], count)?;
+        let d1 = self.readback_f32(&out[1], count)?;
+        let d2 = self.readback_f32(&out[2], count)?;
+        Ok((
+            PlaneF32 { width: p0.width, height: p0.height, data: d0 },
+            PlaneF32 { width: p1.width, height: p1.height, data: d1 },
+            PlaneF32 { width: p2.width, height: p2.height, data: d2 },
+            ms,
+        ))
+    }
 }

@@ -15,7 +15,7 @@ pub use colorspace::{
     yuv_to_rgb, ColorspaceParams,
 };
 pub use depth::{f16_to_f32, f32_to_f16, pack_plane, range_params, unpack_plane};
-pub use dither::pack_plane_dithered;
+pub use dither::{pack_plane_dithered, pack_plane_dithered_into};
 pub use format::{
     ChromaLocation, ColorFamily, ColorPrimaries, DitherType, Error, ImageFormat,
     MatrixCoefficients, PackedImage, PixelRange, PixelType, PlaneF32, ResampleFilter, Result,
