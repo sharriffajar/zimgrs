@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release libzimg.so.2 and verify ABI
+        run: |
+          cargo build --release -p zimgrs-capi --locked
+          ln -sf libzimg.so target/release/libzimg.so.2
+          readelf -d target/release/libzimg.so | grep 'SONAME.*libzimg.so.2'
+          ! readelf -d target/release/libzimg.so | grep -q 'libstdc++.so.6'
+          gcc -O2 scripts/dlopen_probe.c -ldl -o /tmp/dlopen_probe
+          /tmp/dlopen_probe target/release/libzimg.so.2
