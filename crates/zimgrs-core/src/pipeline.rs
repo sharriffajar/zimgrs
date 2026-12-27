@@ -91,11 +91,15 @@ pub fn process_image(
         && (src_fmt.subsample_w > 0 || src_fmt.subsample_h > 0)
         && (need_colorspace || dst_fmt.color_family != ColorFamily::Yuv);
     if chroma_upsampled {
-        let (ox, oy) = src_fmt
+        let src_sw = (1u32 << src_fmt.subsample_w) as f64;
+        let src_sh = (1u32 << src_fmt.subsample_h) as f64;
+        let (src_ox, src_oy) = src_fmt
             .chroma_location
             .offset_in_luma(src_fmt.subsample_w, src_fmt.subsample_h);
-        let shift_x = -ox / (1u32 << src_fmt.subsample_w) as f64;
-        let shift_y = -oy / (1u32 << src_fmt.subsample_h) as f64;
+        let step_x = 1.0 / src_sw;
+        let step_y = 1.0 / src_sh;
+        let shift_x = ((0.5 - 0.5) - src_ox) / src_sw + 0.5 - 0.5 * step_x;
+        let shift_y = ((0.5 - 0.5) - src_oy) / src_sh + 0.5 - 0.5 * step_y;
         for p in 1..3 {
             planes[p] = resample_plane_2d(
                 &planes[p],
@@ -211,12 +215,18 @@ pub fn process_image(
         };
 
         let (shift_x, shift_y, filter) = if is_chroma && chroma_upsampled {
-            let (ox, oy) = dst_fmt
+            let dst_sw = (1u32 << dst_fmt.subsample_w) as f64;
+            let dst_sh = (1u32 << dst_fmt.subsample_h) as f64;
+            let (dst_ox, dst_oy) = dst_fmt
                 .chroma_location
                 .offset_in_luma(dst_fmt.subsample_w, dst_fmt.subsample_h);
-            let scale_x = plane.width as f64 / dst_fmt.width as f64;
-            let scale_y = plane.height as f64 / dst_fmt.height as f64;
-            (ar_left + ox * scale_x, ar_top + oy * scale_y, params.resample_filter_uv)
+            let luma_scale_x = ar_w / dst_fmt.width as f64;
+            let luma_scale_y = ar_h / dst_fmt.height as f64;
+            let step_x = dst_sw * luma_scale_x;
+            let step_y = dst_sh * luma_scale_y;
+            let sx = ((dst_ox + 0.5) * luma_scale_x - 0.5) + 0.5 - 0.5 * step_x;
+            let sy = ((dst_oy + 0.5) * luma_scale_y - 0.5) + 0.5 - 0.5 * step_y;
+            (ar_left + sx, ar_top + sy, params.resample_filter_uv)
         } else if is_chroma {
             // Exact zimg chroma siting shift in source chroma sample coordinates
             let src_sw = (1u32 << src_fmt.subsample_w) as f64;

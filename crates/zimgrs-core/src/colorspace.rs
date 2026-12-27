@@ -18,7 +18,7 @@ const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0;
 // ARIB STD-B67 (HLG) constants
 const HLG_A: f64 = 0.17883277;
 const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
-const HLG_C: f64 = 0.5 - HLG_A * 0.6931471805599453; // 0.5 - a * ln(4a)
+const HLG_C: f64 = 0.55991073; // 0.5 - a * ln(4a)
 
 /// Evaluates the inverse OETF / EOTF: converts encoded signal `v` to scene/display linear light.
 ///
@@ -310,6 +310,44 @@ pub struct ColorspaceParams {
     pub nominal_peak_luminance: f64,
 }
 
+#[inline]
+fn is_rec709_curve(tf: TransferCharacteristics) -> bool {
+    matches!(
+        tf,
+        TransferCharacteristics::Bt709
+            | TransferCharacteristics::Bt601
+            | TransferCharacteristics::Bt2020_10
+            | TransferCharacteristics::Bt2020_12
+    )
+}
+
+#[inline]
+fn is_hdr_transfer(tf: TransferCharacteristics) -> bool {
+    matches!(
+        tf,
+        TransferCharacteristics::St2084 | TransferCharacteristics::StdB67
+    )
+}
+
+/// Applies the ITU-R BT.2100 / BT.2087 forward OOTF (`scene -> display`) with exponent `gamma`.
+#[inline]
+fn apply_ootf(c: [f64; 3], primaries: ColorPrimaries, gamma: f64) -> [f64; 3] {
+    let (kr, kb) = match primaries {
+        ColorPrimaries::Bt2020 => (0.2627, 0.0593),
+        ColorPrimaries::Smpte170m | ColorPrimaries::Smpte240m | ColorPrimaries::Bt470bg => {
+            (0.299, 0.114)
+        }
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y = (kr * c[0] + kg * c[1] + kb * c[2]).max(0.0);
+    if y == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let scale = y.powf(gamma - 1.0);
+    [c[0] * scale, c[1] * scale, c[2] * scale]
+}
+
 /// Converts 3 equal-sized `PlaneF32` planes in place from `src` colorspace to `dst` colorspace.
 pub fn convert_colorspace(
     p0: &mut PlaneF32,
@@ -329,11 +367,17 @@ pub fn convert_colorspace(
     }
 
     let gamut = gamut_matrix(src.primaries, dst.primaries);
+    let src_is_hdr = is_hdr_transfer(src.transfer);
+    let dst_is_hdr = is_hdr_transfer(dst.transfer);
+    let display_referred = src_is_hdr || dst_is_hdr;
     let peak_scale = if (src.nominal_peak_luminance - dst.nominal_peak_luminance).abs() > 1e-6 {
         src.nominal_peak_luminance / dst.nominal_peak_luminance
     } else {
         1.0
     };
+    // BT.2100 HLG system gamma for 1000 nits reference display
+    const HLG_GAMMA: f64 = 1.2;
+    const HLG_PEAK_NITS: f64 = 1000.0;
     let len = p0.data.len();
 
     for i in 0..len {
@@ -344,9 +388,25 @@ pub fn convert_colorspace(
         }
 
         if need_linear {
-            c[0] = to_linear(c[0], src.transfer, src.nominal_peak_luminance);
-            c[1] = to_linear(c[1], src.transfer, src.nominal_peak_luminance);
-            c[2] = to_linear(c[2], src.transfer, src.nominal_peak_luminance);
+            if display_referred && is_rec709_curve(src.transfer) {
+                // ITU-R BT.1886 / zimg display-referred EOTF for Rec.709/601/2020 (gamma = 2.4)
+                c[0] = c[0].max(0.0).powf(2.4);
+                c[1] = c[1].max(0.0).powf(2.4);
+                c[2] = c[2].max(0.0).powf(2.4);
+            } else {
+                c[0] = to_linear(c[0], src.transfer, src.nominal_peak_luminance);
+                c[1] = to_linear(c[1], src.transfer, src.nominal_peak_luminance);
+                c[2] = to_linear(c[2], src.transfer, src.nominal_peak_luminance);
+
+                if display_referred && src.transfer == TransferCharacteristics::StdB67 {
+                    // HLG scene -> display (1000 nits peak)
+                    c = apply_ootf(c, src.primaries, HLG_GAMMA);
+                    let s = HLG_PEAK_NITS / src.nominal_peak_luminance;
+                    c[0] *= s;
+                    c[1] *= s;
+                    c[2] *= s;
+                }
+            }
 
             if src.primaries != dst.primaries {
                 c = mul3x3_vec(&gamut, c);
@@ -358,9 +418,24 @@ pub fn convert_colorspace(
                 c[2] *= peak_scale;
             }
 
-            c[0] = from_linear(c[0], dst.transfer, dst.nominal_peak_luminance);
-            c[1] = from_linear(c[1], dst.transfer, dst.nominal_peak_luminance);
-            c[2] = from_linear(c[2], dst.transfer, dst.nominal_peak_luminance);
+            if display_referred && is_rec709_curve(dst.transfer) {
+                c[0] = c[0].max(0.0).powf(1.0 / 2.4);
+                c[1] = c[1].max(0.0).powf(1.0 / 2.4);
+                c[2] = c[2].max(0.0).powf(1.0 / 2.4);
+            } else {
+                if display_referred && dst.transfer == TransferCharacteristics::StdB67 {
+                    // Display -> HLG scene (1000 nits peak)
+                    let s = dst.nominal_peak_luminance / HLG_PEAK_NITS;
+                    c[0] = (c[0] * s).max(0.0);
+                    c[1] = (c[1] * s).max(0.0);
+                    c[2] = (c[2] * s).max(0.0);
+                    c = apply_ootf(c, dst.primaries, 1.0 / HLG_GAMMA);
+                }
+
+                c[0] = from_linear(c[0], dst.transfer, dst.nominal_peak_luminance);
+                c[1] = from_linear(c[1], dst.transfer, dst.nominal_peak_luminance);
+                c[2] = from_linear(c[2], dst.transfer, dst.nominal_peak_luminance);
+            }
         }
 
         if dst.family == ColorFamily::Yuv && (need_matrix || need_linear) {

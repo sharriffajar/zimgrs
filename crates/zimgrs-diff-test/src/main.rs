@@ -105,6 +105,34 @@ const CORPUS: &[TestCase] = &[
         frames: 2,
         bit_depth: 8,
     },
+    TestCase {
+        name: "Matrix BT.709->BT.2020 NCL 8-bit",
+        input: "testsrc2=size=320x180:rate=24",
+        vf: "format=yuv420p,zscale=min=709:m=2020_ncl:tin=709:t=709:pin=709:p=709",
+        frames: 2,
+        bit_depth: 8,
+    },
+    TestCase {
+        name: "HDR BT.709->PQ BT.2020 10-bit",
+        input: "testsrc2=size=320x180:rate=24",
+        vf: "format=yuv420p10le,zscale=min=709:tin=709:pin=709:m=2020_ncl:t=smpte2084:p=2020",
+        frames: 2,
+        bit_depth: 10,
+    },
+    TestCase {
+        name: "HDR BT.709->HLG BT.2020 10-bit",
+        input: "testsrc2=size=320x180:rate=24",
+        vf: "format=yuv420p10le,zscale=min=709:tin=709:pin=709:m=2020_ncl:t=arib-std-b67:p=2020",
+        frames: 2,
+        bit_depth: 10,
+    },
+    TestCase {
+        name: "YUV420P->RGB24 BT.709",
+        input: "testsrc2=size=320x180:rate=24",
+        vf: "format=yuv420p,zscale=min=709:tin=709:pin=709:m=gbr:t=709:p=709,format=gbrp",
+        frames: 2,
+        bit_depth: 8,
+    },
 ];
 
 fn run_ffmpeg(input: &str, vf: &str, frames: u32, out: &Path, preload: Option<&Path>) {

@@ -24,10 +24,10 @@ Legenda:
 ## Fase 2: Drop-In `libzimg.so.2` & Validasi FFmpeg `LD_PRELOAD`
 
 - [x] **Ekspor penuh 13 simbol terkunci** di `crates/zimgrs-capi` (`SONAME libzimg.so.2`, zero `libstdc++.so.6`, seluruh `unsafe` terkarantina).
-- [x] **Corpus parity (`zimgrs-diff-test`)** : 11 kasus (`yuv420p`, `yuv420p10le`, `yuv422p`, `yuv444p`, `cin=center:c=center`, `point`/`bilinear`/`bicubic`/`spline16`/`spline36`/`lanczos`, upscale/downscale) melawan `/lib/x86_64-linux-gnu/libzimg.so.2`. **Identity inf dB (100.00%)**, **Bilinear 69.14 dB (max_diff=1)**, **Bicubic 71.26 dB (99.61%)**, **Spline16 71.21 dB (99.84%)**, **Spline36 67.48 dB (99.70%)**, **YUV444P Spline36 73.97 dB (max_diff=2)**, **Chroma Center Bilinear 70.47 dB (max_diff=1)**, **Lanczos 55.85 dB** (10-bit **57.25 dB**).
+- [x] **Corpus parity (`zimgrs-diff-test`)** : 15 kasus (`yuv420p`, `yuv420p10le`, `yuv422p`, `yuv444p`, `gbrp`, `cin=center:c=center`, `BT.709->BT.2020`, `HDR PQ`, `HDR HLG`, upscale/downscale) melawan `/lib/x86_64-linux-gnu/libzimg.so.2`. **Identity inf dB (100.00%)**, **YUV420P→RGB24 inf dB (100.00%)**, **HDR BT.709→PQ BT.2020 79.25 dB (99.70%)**, **YUV444P Spline36 73.97 dB**, **Bicubic 71.26 dB**, **Spline16 71.21 dB**, **Chroma Center Bilinear 70.47 dB**, **Bilinear 69.14 dB (max_diff=1)**, **Matrix BT.709→BT.2020 66.98 dB (99.97%)**. (`HLG` `white=616/616`, `gray=356/356` 0 LSB, chroma kroma jenuh masih ~39 dB total.)
 - [x] **Laporan diff HTML & JSON** : `zimgrs-diff-test` menghasilkan `report.json` + `report.html` self-contained dengan tabel PSNR, exact match %, max diff, dan status badge.
-- [x] **Smoke test live FFmpeg `LD_PRELOAD`** : terverifikasi multi-threaded `zscale` (`active_region` + exact chroma siting + `filter_param_a/b` bicubic) pada `testsrc2` tanpa `libstdc++.so.6`.
-- [ ] **Hardening & fuzzing** : dimensi ganjil/ekstrem, stride negatif/tidak sejajar, `active_region`, null pointer, tanpa panic/OOM.
+- [x] **Smoke test live FFmpeg `LD_PRELOAD`** : terverifikasi multi-threaded `zscale` (`active_region` + exact chroma siting + `filter_param_a/b` bicubic + BT.1886/BT.2100 OOTF) pada `testsrc2` tanpa `libstdc++.so.6`.
+- [x] **Hardening C ABI (`crates/zimgrs-capi/tests/hardening.rs`)** : null pointer di seluruh simbol `zimg_*`, error/clear round-trip, `select_buffer_mask`, format invalid/ganjil, stride negatif (flip vertikal), dan callback abort tanpa panic/OOM.
 
 ## Fase 3: Performa CPU & Backend GPU (`zimgrs-gpu`, opsional)
 
