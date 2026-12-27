@@ -1,0 +1,23 @@
+# Audited libzimg C ABI symbols (target SONAME: libzimg.so.2)
+# Reference: /lib/x86_64-linux-gnu/libzimg.so.2 (system libzimg)
+# System DT_NEEDED: libstdc++.so.6, libm.so.6, libc.so.6, ld-linux-x86-64.so.2, libgcc_s.so.1
+# Primary consumers: FFmpeg libavfilter/vf_zscale.c (--enable-libzimg), VapourSynth, Av1an
+
+## Version & error reporting
+zimg_get_api_version
+zimg_get_version_info
+zimg_get_last_error
+zimg_clear_last_error
+
+## Format & builder defaults
+zimg_image_format_default
+zimg_graph_builder_params_default
+zimg_select_buffer_mask
+
+## Filter graph lifecycle & execution
+zimg_filter_graph_build
+zimg_filter_graph_get_tmp_size
+zimg_filter_graph_get_input_buffering
+zimg_filter_graph_get_output_buffering
+zimg_filter_graph_process
+zimg_filter_graph_free

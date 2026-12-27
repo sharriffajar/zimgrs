@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zimgrs",
+    "crates/zimgrs-core",
+    "crates/zimgrs-capi",
+    "crates/zimgrs-diff-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.78"
+repository = "https://github.com/sharriffajar/zimgrs"
+homepage = "https://nvm.web.id/zimgrs/"
+keywords = ["zimg", "zscale", "hdr", "ffmpeg", "scaling"]
+categories = ["multimedia::video"]
+
+[workspace.dependencies]
+zimgrs-core = { path = "crates/zimgrs-core", version = "0.1.0" }

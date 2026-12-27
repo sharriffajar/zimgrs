@@ -1,0 +1,11 @@
+[package]
+name = "zimgrs-diff-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Differential parity harness comparing zimgrs against system libzimg.so.2"
+publish = false
+
+[dependencies]
+zimgrs-core.workspace = true

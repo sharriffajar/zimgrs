@@ -1,0 +1,14 @@
+[package]
+name = "zimgrs-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Drop-in libzimg.so.2 C ABI layer for zimgrs"
+
+[lib]
+name = "zimg"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zimgrs-core.workspace = true
