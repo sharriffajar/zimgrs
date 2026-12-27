@@ -1,0 +1,17 @@
+[package]
+name = "zimgrs-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Optional pure-Rust wgpu compute backend for zimgrs (Lanczos/Spline scaling, HDR PQ/HLG, Bayer dither)"
+
+[dependencies]
+zimgrs-core.workspace = true
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[[bin]]
+name = "bench_gpu"
+path = "src/bin/bench_gpu.rs"

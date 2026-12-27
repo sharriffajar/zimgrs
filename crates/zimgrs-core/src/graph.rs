@@ -77,15 +77,29 @@ fn apply_ootf(c: [f64; 3], primaries: crate::format::ColorPrimaries, gamma: f64)
     [c[0] * scale, c[1] * scale, c[2] * scale]
 }
 
+const TRANSFER_LUT_SIZE: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct PlaneResamplePlan {
     weights_x: Option<FilterWeights>,
     weights_y: Option<FilterWeights>,
 }
 
-/// A compiled, immutable conversion graph with precomputed resampling weights
-/// and colorspace matrices. Execute repeatedly with a `&mut ScratchPool` for
-/// zero steady-state allocations.
+/// Evaluates a linearly interpolated 1D transfer LUT on `[0.0, 1.0]`, falling back to `f` outside.
+#[inline]
+fn eval_lut(lut: &[f64; TRANSFER_LUT_SIZE + 1], x: f64) -> Option<f64> {
+    if !(0.0..=1.0).contains(&x) {
+        return None;
+    }
+    let pos = x * TRANSFER_LUT_SIZE as f64;
+    let idx = (pos as usize).min(TRANSFER_LUT_SIZE - 1);
+    let frac = pos - idx as f64;
+    Some(lut[idx] + (lut[idx + 1] - lut[idx]) * frac)
+}
+
+/// A compiled, immutable conversion graph with precomputed resampling weights,
+/// transfer LUTs, and colorspace matrices. Execute repeatedly with a `&mut ScratchPool`
+/// for zero steady-state allocations.
 #[derive(Debug, Clone)]
 pub struct CompiledGraph {
     pub src_format: ImageFormat,
@@ -100,6 +114,8 @@ pub struct CompiledGraph {
     display_referred: bool,
     gamut: [[f64; 3]; 3],
     peak_scale: f64,
+    src_lut: Option<Box<[f64; TRANSFER_LUT_SIZE + 1]>>,
+    dst_lut: Option<Box<[f64; TRANSFER_LUT_SIZE + 1]>>,
     plane_plans: Vec<PlaneResamplePlan>,
 }
 
@@ -289,6 +305,37 @@ impl CompiledGraph {
             });
         }
 
+        let (src_lut, dst_lut) = if need_linear {
+            let mut sl = Box::new([0.0f64; TRANSFER_LUT_SIZE + 1]);
+            let mut dl = Box::new([0.0f64; TRANSFER_LUT_SIZE + 1]);
+            for i in 0..=TRANSFER_LUT_SIZE {
+                let x = i as f64 / TRANSFER_LUT_SIZE as f64;
+                sl[i] = if display_referred && is_rec709_curve(src_format.transfer_characteristics)
+                {
+                    x.powf(2.4)
+                } else {
+                    to_linear(
+                        x,
+                        src_format.transfer_characteristics,
+                        src_format.nominal_peak_luminance,
+                    )
+                };
+                dl[i] = if display_referred && is_rec709_curve(dst_format.transfer_characteristics)
+                {
+                    x.powf(1.0 / 2.4)
+                } else {
+                    from_linear(
+                        x,
+                        dst_format.transfer_characteristics,
+                        dst_format.nominal_peak_luminance,
+                    )
+                };
+            }
+            (Some(sl), Some(dl))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             src_format,
             dst_format,
@@ -302,6 +349,8 @@ impl CompiledGraph {
             display_referred,
             gamut,
             peak_scale,
+            src_lut,
+            dst_lut,
             plane_plans,
         })
     }
@@ -363,6 +412,7 @@ impl CompiledGraph {
     }
 
     fn resample_h_into(src: &PlaneF32, weights: &FilterWeights, dst: &mut PlaneF32) {
+        let src_w = src.width;
         let dst_w = weights.dst_len;
         let h = src.height;
         dst.width = dst_w;
@@ -371,16 +421,33 @@ impl CompiledGraph {
         if dst.data.len() < needed {
             dst.data.resize(needed, 0.0);
         }
+        let rows = &weights.rows;
         for y in 0..h {
-            let srow = &src.data[y * src.width..(y + 1) * src.width];
+            let srow = &src.data[y * src_w..(y + 1) * src_w];
             let drow = &mut dst.data[y * dst_w..(y + 1) * dst_w];
-            for (x, row) in weights.rows.iter().enumerate() {
-                let mut sum = 0.0f32;
-                let slice = &srow[row.left..row.left + row.weights.len()];
-                for (&s, &w) in slice.iter().zip(row.weights.iter()) {
+            for (d, row) in drow.iter_mut().zip(rows.iter()) {
+                let wslice = row.weights.as_slice();
+                let sslice = &srow[row.left..row.left + wslice.len()];
+                // 4-way unrolled accumulation for clean auto-vectorization
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let sc = sslice.chunks_exact(4);
+                let wc = wslice.chunks_exact(4);
+                let sr = sc.remainder();
+                let wr = wc.remainder();
+                for (s4, w4) in sc.zip(wc) {
+                    a0 += s4[0] * w4[0];
+                    a1 += s4[1] * w4[1];
+                    a2 += s4[2] * w4[2];
+                    a3 += s4[3] * w4[3];
+                }
+                let mut sum = (a0 + a1) + (a2 + a3);
+                for (&s, &w) in sr.iter().zip(wr.iter()) {
                     sum += s * w;
                 }
-                drow[x] = sum;
+                *d = sum;
             }
         }
     }
@@ -394,15 +461,25 @@ impl CompiledGraph {
         if dst.data.len() < needed {
             dst.data.resize(needed, 0.0);
         }
-        dst.data[..needed].fill(0.0);
         for (y, row) in weights.rows.iter().enumerate() {
             let drow = &mut dst.data[y * w..(y + 1) * w];
-            for (k, &weight) in row.weights.iter().enumerate() {
-                let sr = row.left + k;
+            let mut iter = row.weights.iter().enumerate();
+            if let Some((k0, &w0)) = iter.next() {
+                // First tap overwrites dst instead of clearing the full plane first
+                let sr = row.left + k0;
                 let srow = &src.data[sr * w..(sr + 1) * w];
                 for (d, &s) in drow.iter_mut().zip(srow.iter()) {
-                    *d += s * weight;
+                    *d = s * w0;
                 }
+                for (k, &weight) in iter {
+                    let sr = row.left + k;
+                    let srow = &src.data[sr * w..(sr + 1) * w];
+                    for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                        *d += s * weight;
+                    }
+                }
+            } else {
+                drow.fill(0.0);
             }
         }
     }
@@ -535,28 +612,27 @@ impl CompiledGraph {
                     c = yuv_to_rgb(c[0], c[1], c[2], self.src_format.matrix_coefficients);
                 }
                 if self.need_linear {
+                    let src_lut_ref = self.src_lut.as_deref();
                     if self.display_referred
                         && is_rec709_curve(self.src_format.transfer_characteristics)
                     {
-                        c[0] = c[0].max(0.0).powf(2.4);
-                        c[1] = c[1].max(0.0).powf(2.4);
-                        c[2] = c[2].max(0.0).powf(2.4);
+                        for ch in &mut c {
+                            *ch = src_lut_ref
+                                .and_then(|lut| eval_lut(lut, *ch))
+                                .unwrap_or_else(|| ch.max(0.0).powf(2.4));
+                        }
                     } else {
-                        c[0] = to_linear(
-                            c[0],
-                            self.src_format.transfer_characteristics,
-                            self.src_format.nominal_peak_luminance,
-                        );
-                        c[1] = to_linear(
-                            c[1],
-                            self.src_format.transfer_characteristics,
-                            self.src_format.nominal_peak_luminance,
-                        );
-                        c[2] = to_linear(
-                            c[2],
-                            self.src_format.transfer_characteristics,
-                            self.src_format.nominal_peak_luminance,
-                        );
+                        for ch in &mut c {
+                            *ch = src_lut_ref
+                                .and_then(|lut| eval_lut(lut, *ch))
+                                .unwrap_or_else(|| {
+                                    to_linear(
+                                        *ch,
+                                        self.src_format.transfer_characteristics,
+                                        self.src_format.nominal_peak_luminance,
+                                    )
+                                });
+                        }
                         if self.display_referred
                             && self.src_format.transfer_characteristics
                                 == TransferCharacteristics::StdB67
@@ -576,12 +652,15 @@ impl CompiledGraph {
                         c[1] *= self.peak_scale;
                         c[2] *= self.peak_scale;
                     }
+                    let dst_lut_ref = self.dst_lut.as_deref();
                     if self.display_referred
                         && is_rec709_curve(self.dst_format.transfer_characteristics)
                     {
-                        c[0] = c[0].max(0.0).powf(1.0 / 2.4);
-                        c[1] = c[1].max(0.0).powf(1.0 / 2.4);
-                        c[2] = c[2].max(0.0).powf(1.0 / 2.4);
+                        for ch in &mut c {
+                            *ch = dst_lut_ref
+                                .and_then(|lut| eval_lut(lut, *ch))
+                                .unwrap_or_else(|| ch.max(0.0).powf(1.0 / 2.4));
+                        }
                     } else {
                         if self.display_referred
                             && self.dst_format.transfer_characteristics
@@ -593,21 +672,17 @@ impl CompiledGraph {
                             c[2] = (c[2] * s).max(0.0);
                             c = apply_ootf(c, self.dst_format.color_primaries, 1.0 / HLG_GAMMA);
                         }
-                        c[0] = from_linear(
-                            c[0],
-                            self.dst_format.transfer_characteristics,
-                            self.dst_format.nominal_peak_luminance,
-                        );
-                        c[1] = from_linear(
-                            c[1],
-                            self.dst_format.transfer_characteristics,
-                            self.dst_format.nominal_peak_luminance,
-                        );
-                        c[2] = from_linear(
-                            c[2],
-                            self.dst_format.transfer_characteristics,
-                            self.dst_format.nominal_peak_luminance,
-                        );
+                        for ch in &mut c {
+                            *ch = dst_lut_ref
+                                .and_then(|lut| eval_lut(lut, *ch))
+                                .unwrap_or_else(|| {
+                                    from_linear(
+                                        *ch,
+                                        self.dst_format.transfer_characteristics,
+                                        self.dst_format.nominal_peak_luminance,
+                                    )
+                                });
+                        }
                     }
                 }
                 if self.dst_format.color_family == ColorFamily::Yuv
