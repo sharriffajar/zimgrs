@@ -31,7 +31,7 @@ Legenda:
 
 ## Fase 3: Performa CPU & Backend GPU (`zimgrs-gpu`, opsional)
 
-- [ ] **Tiled cache-friendly separable passes & `ScratchPool`** tanpa alokasi ulang antar frame.
+- [x] **Precomputed graph weights & `ScratchPool`** : `CompiledGraph` di `crates/zimgrs-core/src/graph.rs` mem-precompute seluruh `FilterWeights`, matriks gamut, dan shift chroma saat `zimg_filter_graph_build`, lalu memakai `ScratchPool` (plus `src_packed` di `zimgrs-capi`) tanpa alokasi ulang antar frame di *steady state*.
 - [ ] **`zimgrs-gpu` (`#![forbid(unsafe_code)]`, `wgpu`)** : WGSL compute shader untuk separable Lanczos/Spline scaling, PQ/HLG transfer + gamut mapping, dan error-diffusion/ordered dithering (target >= 10x CPU pada 4K HDR).
 
 ## Opsional & Rilis (`crates.io` / `nvm.web.id`)

@@ -9,11 +9,12 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::Mutex;
 
 use zimgrs_core::{
-    process_image, ActiveRegion, ChromaLocation, ColorFamily, ColorPrimaries, DitherType,
-    ImageFormat, MatrixCoefficients, PackedImage, PipelineParams, PixelRange, PixelType,
-    ResampleFilter, TransferCharacteristics,
+    ActiveRegion, ChromaLocation, ColorFamily, ColorPrimaries, CompiledGraph, DitherType,
+    ImageFormat, MatrixCoefficients, PixelRange, PixelType, PipelineParams, ResampleFilter,
+    ScratchPool, TransferCharacteristics,
 };
 
 pub const ZIMG_API_VERSION_MAJOR: c_uint = 2;
@@ -190,11 +191,15 @@ pub struct zimg_image_buffer {
 pub type zimg_filter_graph_callback =
     Option<unsafe extern "C" fn(user: *mut c_void, i: c_uint, left: c_uint, right: c_uint) -> c_int>;
 
+struct GraphState {
+    src_packed: Vec<Vec<u8>>,
+    scratch: ScratchPool,
+}
+
 /// Opaque compiled filter graph handle.
 pub struct zimg_filter_graph {
-    src_format: ImageFormat,
-    dst_format: ImageFormat,
-    params: PipelineParams,
+    compiled: CompiledGraph,
+    state: Mutex<GraphState>,
 }
 
 #[derive(Default)]
@@ -562,10 +567,27 @@ pub unsafe extern "C" fn zimg_filter_graph_build(
             }
         };
 
+        let src_count = src_fmt.color_family.plane_count();
+        let src_bps = src_fmt.pixel_type.byte_size();
+        let mut src_packed = Vec::with_capacity(src_count);
+        for p in 0..src_count {
+            let (pw, ph) = src_fmt.plane_dimensions(p);
+            src_packed.push(vec![0u8; pw * ph * src_bps]);
+        }
+        let compiled = match CompiledGraph::compile(src_fmt, dst_fmt, pipe_params) {
+            Ok(c) => c,
+            Err(e) => {
+                set_last_error(ZIMG_ERROR_ILLEGAL_ARGUMENT, &e.to_string());
+                return ptr::null_mut();
+            }
+        };
+
         let graph = Box::new(zimg_filter_graph {
-            src_format: src_fmt,
-            dst_format: dst_fmt,
-            params: pipe_params,
+            compiled,
+            state: Mutex::new(GraphState {
+                src_packed,
+                scratch: ScratchPool::new(),
+            }),
         });
         Box::into_raw(graph)
     }));
@@ -603,7 +625,7 @@ pub unsafe extern "C" fn zimg_filter_graph_get_input_buffering(
         return ZIMG_ERROR_ILLEGAL_ARGUMENT;
     }
     let g = &*graph;
-    *out = g.src_format.height as c_uint;
+    *out = g.compiled.src_format.height as c_uint;
     ZIMG_ERROR_SUCCESS
 }
 
@@ -617,7 +639,7 @@ pub unsafe extern "C" fn zimg_filter_graph_get_output_buffering(
         return ZIMG_ERROR_ILLEGAL_ARGUMENT;
     }
     let g = &*graph;
-    *out = g.dst_format.height as c_uint;
+    *out = g.compiled.dst_format.height as c_uint;
     ZIMG_ERROR_SUCCESS
 }
 
@@ -641,37 +663,37 @@ pub unsafe extern "C" fn zimg_filter_graph_process(
         let src_buf = &*src;
         let dst_buf = &*dst;
 
-        let src_count = g.src_format.color_family.plane_count();
-        let dst_count = g.dst_format.color_family.plane_count();
+        let src_count = g.compiled.src_format.color_family.plane_count();
+        let dst_count = g.compiled.dst_format.color_family.plane_count();
 
         if let Some(cb) = unpack_cb {
-            let ret = cb(unpack_user, 0, 0, g.src_format.height as c_uint);
+            let ret = cb(unpack_user, 0, 0, g.compiled.src_format.height as c_uint);
             if ret != 0 {
                 set_last_error(ZIMG_ERROR_USER_CALLBACK_FAILED, "unpack callback failed");
                 return ZIMG_ERROR_USER_CALLBACK_FAILED;
             }
         }
 
-        // Copy strided caller input planes into a tightly packed PackedImage
-        let mut src_img = match PackedImage::new(g.src_format.clone()) {
-            Ok(img) => img,
-            Err(e) => {
-                set_last_error(ZIMG_ERROR_ILLEGAL_ARGUMENT, &e.to_string());
-                return ZIMG_ERROR_ILLEGAL_ARGUMENT;
-            }
+        let mut guard = match g.state.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        let src_bps = g.src_format.pixel_type.byte_size();
+        let state = &mut *guard;
+
+        // Copy strided caller input planes into preallocated scratch input planes
+        let src_bps = g.compiled.src_format.pixel_type.byte_size();
         for p in 0..src_count {
             let plane_desc = &src_buf.plane[p];
             if plane_desc.data.is_null() {
                 set_last_error(ZIMG_ERROR_ILLEGAL_ARGUMENT, "null source plane pointer");
                 return ZIMG_ERROR_ILLEGAL_ARGUMENT;
             }
-            let (w, h) = g.src_format.plane_dimensions(p);
+            let (w, h) = g.compiled.src_format.plane_dimensions(p);
             let row_bytes = w * src_bps;
             let base = plane_desc.data as *const u8;
             let stride = plane_desc.stride;
             let mask = plane_desc.mask;
+            let dst_packed = &mut state.src_packed[p];
             for y in 0..h {
                 let my = if mask == ZIMG_BUFFER_MAX {
                     y
@@ -682,33 +704,37 @@ pub unsafe extern "C" fn zimg_filter_graph_process(
                 let dst_start = y * row_bytes;
                 ptr::copy_nonoverlapping(
                     src_row,
-                    src_img.planes[p][dst_start..dst_start + row_bytes].as_mut_ptr(),
+                    dst_packed[dst_start..dst_start + row_bytes].as_mut_ptr(),
                     row_bytes,
                 );
             }
         }
 
-        let dst_img = match process_image(&src_img, &g.dst_format, &g.params) {
-            Ok(img) => img,
-            Err(e) => {
-                set_last_error(ZIMG_ERROR_LOGIC_ERROR, &e.to_string());
-                return ZIMG_ERROR_LOGIC_ERROR;
+        let out_planes = {
+            let refs: Vec<&[u8]> = state.src_packed.iter().map(|v| v.as_slice()).collect();
+            match g.compiled.process_into_scratch(&refs, &mut state.scratch) {
+                Ok(out) => out,
+                Err(e) => {
+                    set_last_error(ZIMG_ERROR_LOGIC_ERROR, &e.to_string());
+                    return ZIMG_ERROR_LOGIC_ERROR;
+                }
             }
         };
 
         // Write tightly packed output planes back to caller's strided destination buffers
-        let dst_bps = g.dst_format.pixel_type.byte_size();
+        let dst_bps = g.compiled.dst_format.pixel_type.byte_size();
         for p in 0..dst_count {
             let plane_desc = &dst_buf.plane[p];
             if plane_desc.data.is_null() {
                 set_last_error(ZIMG_ERROR_ILLEGAL_ARGUMENT, "null destination plane pointer");
                 return ZIMG_ERROR_ILLEGAL_ARGUMENT;
             }
-            let (w, h) = g.dst_format.plane_dimensions(p);
+            let (w, h) = g.compiled.dst_format.plane_dimensions(p);
             let row_bytes = w * dst_bps;
             let base = plane_desc.data as *mut u8;
             let stride = plane_desc.stride;
             let mask = plane_desc.mask;
+            let src_packed = &out_planes[p];
             for y in 0..h {
                 let my = if mask == ZIMG_BUFFER_MAX {
                     y
@@ -718,7 +744,7 @@ pub unsafe extern "C" fn zimg_filter_graph_process(
                 let dst_row = base.offset(my as isize * stride);
                 let src_start = y * row_bytes;
                 ptr::copy_nonoverlapping(
-                    dst_img.planes[p][src_start..src_start + row_bytes].as_ptr(),
+                    src_packed[src_start..src_start + row_bytes].as_ptr(),
                     dst_row,
                     row_bytes,
                 );
@@ -726,7 +752,7 @@ pub unsafe extern "C" fn zimg_filter_graph_process(
         }
 
         if let Some(cb) = pack_cb {
-            let ret = cb(pack_user, 0, 0, g.dst_format.height as c_uint);
+            let ret = cb(pack_user, 0, 0, g.compiled.dst_format.height as c_uint);
             if ret != 0 {
                 set_last_error(ZIMG_ERROR_USER_CALLBACK_FAILED, "pack callback failed");
                 return ZIMG_ERROR_USER_CALLBACK_FAILED;

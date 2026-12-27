@@ -6,6 +6,7 @@ pub mod colorspace;
 pub mod depth;
 pub mod dither;
 pub mod format;
+pub mod graph;
 pub mod pipeline;
 pub mod resample;
 
@@ -20,6 +21,7 @@ pub use format::{
     MatrixCoefficients, PackedImage, PixelRange, PixelType, PlaneF32, ResampleFilter, Result,
     TransferCharacteristics,
 };
+pub use graph::{CompiledGraph, ScratchPool};
 pub use pipeline::{process_image, ActiveRegion, PipelineParams};
 pub use resample::{
     eval_kernel, filter_support, resample_horizontal, resample_plane_2d,
